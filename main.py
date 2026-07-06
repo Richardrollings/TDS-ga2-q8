@@ -1,84 +1,139 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import ollama
-import json
-import re
+from collections import defaultdict, deque
+import time
+import uuid
+import base64
 
 app = FastAPI()
 
+# ---------------- CORS ----------------
 
-class InvoiceRequest(BaseModel):
-    text: str
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------------- CONFIG ----------------
+
+TOTAL_ORDERS = 58
+RATE_LIMIT = 16
+WINDOW = 10
+
+# ---------------- STORAGE ----------------
+
+idempotency_store = {}
+
+rate_buckets = defaultdict(deque)
+
+catalog = [
+    {
+        "id": i,
+        "name": f"Order {i}"
+    }
+    for i in range(1, TOTAL_ORDERS + 1)
+]
 
 
-class InvoiceResponse(BaseModel):
-    vendor: str
-    amount: float
-    currency: str
-    date: str
+class OrderRequest(BaseModel):
+    item: str = "sample"
+    quantity: int = 1
 
 
-@app.post("/extract", response_model=InvoiceResponse)
-def extract(req: InvoiceRequest):
+# ---------------- RATE LIMIT ----------------
 
-    if not req.text.strip():
-        return InvoiceResponse(
-            vendor="",
-            amount=0,
-            currency="USD",
-            date=""
+@app.middleware("http")
+async def rate_limit(request, call_next):
+
+    client = request.headers.get(
+        "X-Client-Id",
+        "anonymous"
+    )
+
+    now = time.time()
+
+    bucket = rate_buckets[client]
+
+    while bucket and now - bucket[0] > WINDOW:
+        bucket.popleft()
+
+    if len(bucket) >= RATE_LIMIT:
+
+        retry = int(WINDOW - (now - bucket[0])) + 1
+
+        return Response(
+            status_code=429,
+            headers={
+                "Retry-After": str(retry)
+            }
         )
 
-    prompt = f"""
-Extract the invoice information.
+    bucket.append(now)
 
-Return ONLY valid JSON.
+    return await call_next(request)
 
-Schema:
 
-{{
-    "vendor":"",
-    "amount":0,
-    "currency":"",
-    "date":"YYYY-MM-DD"
-}}
+# ---------------- POST /orders ----------------
 
-Invoice:
+@app.post("/orders", status_code=201)
+def create_order(
+    order: OrderRequest,
+    response: Response,
+    idempotency_key: str = Header(None, alias="Idempotency-Key")
+):
 
-{req.text}
-"""
+    if not idempotency_key:
+        raise HTTPException(400, "Missing Idempotency-Key")
 
-    response = ollama.chat(
-        model="llama3.2",
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ]
-    )
+    if idempotency_key in idempotency_store:
+        response.status_code = 200
+        return idempotency_store[idempotency_key]
 
-    content = response["message"]["content"]
+    new_order = {
+        "id": str(uuid.uuid4()),
+        "item": order.item,
+        "quantity": order.quantity
+    }
 
-    # Find JSON if model adds extra text
-    match = re.search(r"\{.*\}", content, re.S)
+    idempotency_store[idempotency_key] = new_order
 
-    if match:
-        content = match.group()
+    return new_order
 
-    try:
-        data = json.loads(content)
-    except:
-        data = {
-            "vendor": "",
-            "amount": 0,
-            "currency": "USD",
-            "date": ""
-        }
 
-    return InvoiceResponse(
-        vendor=str(data.get("vendor", "")),
-        amount=float(data.get("amount", 0)),
-        currency=str(data.get("currency", "USD")).upper(),
-        date=str(data.get("date", "")),
-    )
+# ---------------- GET /orders ----------------
+
+@app.get("/orders")
+def list_orders(
+    limit: int = 10,
+    cursor: str | None = None
+):
+
+    start = 0
+
+    if cursor:
+        try:
+            start = int(
+                base64.b64decode(cursor).decode()
+            )
+        except:
+            start = 0
+
+    end = min(start + limit, TOTAL_ORDERS)
+
+    items = catalog[start:end]
+
+    next_cursor = None
+
+    if end < TOTAL_ORDERS:
+        next_cursor = base64.b64encode(
+            str(end).encode()
+        ).decode()
+
+    return {
+        "items": items,
+        "next_cursor": next_cursor
+    }

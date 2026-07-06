@@ -1,15 +1,18 @@
-from fastapi import FastAPI, Header, HTTPException, Response
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from collections import defaultdict, deque
 import time
 import uuid
 import base64
+from collections import defaultdict, deque
 
-app = FastAPI()
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
-# ---------------- CORS ----------------
+app = FastAPI(title="Orders API")
 
+# -------------------------
+# CORS
+# -------------------------
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,22 +21,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------- CONFIG ----------------
-
+# -------------------------
+# CONFIG
+# -------------------------
 TOTAL_ORDERS = 58
 RATE_LIMIT = 16
 WINDOW = 10
 
-# ---------------- STORAGE ----------------
-
+# -------------------------
+# In-memory storage
+# -------------------------
 idempotency_store = {}
 
-rate_buckets = defaultdict(deque)
+rate_limits = defaultdict(deque)
 
 catalog = [
     {
         "id": i,
-        "name": f"Order {i}"
+        "item": f"Item {i}",
+        "status": "created"
     }
     for i in range(1, TOTAL_ORDERS + 1)
 ]
@@ -44,31 +50,31 @@ class OrderRequest(BaseModel):
     quantity: int = 1
 
 
-# ---------------- RATE LIMIT ----------------
-
+# -------------------------
+# Rate Limiter Middleware
+# -------------------------
 @app.middleware("http")
-async def rate_limit(request, call_next):
+async def rate_limit(request: Request, call_next):
 
-    client = request.headers.get(
-        "X-Client-Id",
-        "anonymous"
-    )
+    client = request.headers.get("X-Client-Id", "anonymous")
 
     now = time.time()
 
-    bucket = rate_buckets[client]
+    bucket = rate_limits[client]
 
     while bucket and now - bucket[0] > WINDOW:
         bucket.popleft()
 
     if len(bucket) >= RATE_LIMIT:
+        retry_after = max(1, int(WINDOW - (now - bucket[0])))
 
-        retry = int(WINDOW - (now - bucket[0])) + 1
-
-        return Response(
+        return JSONResponse(
             status_code=429,
             headers={
-                "Retry-After": str(retry)
+                "Retry-After": str(retry_after)
+            },
+            content={
+                "detail": "Rate limit exceeded"
             }
         )
 
@@ -77,39 +83,55 @@ async def rate_limit(request, call_next):
     return await call_next(request)
 
 
-# ---------------- POST /orders ----------------
+# -------------------------
+# Health endpoint
+# -------------------------
+@app.get("/")
+def home():
+    return {
+        "status": "running"
+    }
 
+
+# -------------------------
+# Create Order
+# -------------------------
 @app.post("/orders", status_code=201)
 def create_order(
     order: OrderRequest,
-    response: Response,
-    idempotency_key: str = Header(None, alias="Idempotency-Key")
+    idempotency_key: str = Header(
+        None,
+        alias="Idempotency-Key"
+    ),
 ):
 
     if not idempotency_key:
-        raise HTTPException(400, "Missing Idempotency-Key")
+        raise HTTPException(
+            status_code=400,
+            detail="Missing Idempotency-Key"
+        )
 
     if idempotency_key in idempotency_store:
-        response.status_code = 200
         return idempotency_store[idempotency_key]
 
-    new_order = {
+    created = {
         "id": str(uuid.uuid4()),
         "item": order.item,
-        "quantity": order.quantity
+        "quantity": order.quantity,
     }
 
-    idempotency_store[idempotency_key] = new_order
+    idempotency_store[idempotency_key] = created
 
-    return new_order
+    return created
 
 
-# ---------------- GET /orders ----------------
-
+# -------------------------
+# Pagination
+# -------------------------
 @app.get("/orders")
 def list_orders(
     limit: int = 10,
-    cursor: str | None = None
+    cursor: str | None = None,
 ):
 
     start = 0
@@ -117,9 +139,9 @@ def list_orders(
     if cursor:
         try:
             start = int(
-                base64.b64decode(cursor).decode()
+                base64.urlsafe_b64decode(cursor.encode()).decode()
             )
-        except:
+        except Exception:
             start = 0
 
     end = min(start + limit, TOTAL_ORDERS)
@@ -129,11 +151,11 @@ def list_orders(
     next_cursor = None
 
     if end < TOTAL_ORDERS:
-        next_cursor = base64.b64encode(
+        next_cursor = base64.urlsafe_b64encode(
             str(end).encode()
         ).decode()
 
     return {
         "items": items,
-        "next_cursor": next_cursor
+        "next_cursor": next_cursor,
     }
